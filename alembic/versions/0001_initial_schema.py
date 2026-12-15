@@ -24,6 +24,7 @@ def upgrade() -> None:
         "workflows",
         sa.Column("id", sa.BigInteger(), autoincrement=True, nullable=False),
         sa.Column("name", sa.String(length=255), nullable=False),
+        sa.Column("idempotency_key", sa.String(length=255), nullable=True),
         sa.Column(
             "input",
             postgresql.JSONB(astext_type=sa.Text()),
@@ -48,6 +49,7 @@ def upgrade() -> None:
             name=op.f("ck_workflows_valid_workflow_status"),
         ),
         sa.PrimaryKeyConstraint("id", name=op.f("pk_workflows")),
+        sa.UniqueConstraint("name", "idempotency_key", name="uq_workflows_name_idempotency_key"),
     )
 
     op.create_table(
@@ -55,6 +57,7 @@ def upgrade() -> None:
         sa.Column("id", sa.BigInteger(), autoincrement=True, nullable=False),
         sa.Column("workflow_id", sa.BigInteger(), nullable=False),
         sa.Column("name", sa.String(length=255), nullable=False),
+        sa.Column("step_type", sa.String(length=255), nullable=False),
         sa.Column(
             "status",
             sa.String(length=32),
@@ -82,6 +85,10 @@ def upgrade() -> None:
             "status IN ('PENDING', 'RUNNING', 'SUCCEEDED', 'FAILED', 'CANCELLED')",
             name=op.f("ck_steps_valid_step_status"),
         ),
+        sa.CheckConstraint(
+            "status <> 'RUNNING' OR (worker_id IS NOT NULL AND lease_expires_at IS NOT NULL)",
+            name=op.f("ck_steps_running_requires_lease"),
+        ),
         sa.CheckConstraint("retries_used >= 0", name=op.f("ck_steps_non_negative_retries_used")),
         sa.CheckConstraint("max_retries >= 0", name=op.f("ck_steps_non_negative_max_retries")),
         sa.CheckConstraint("claim_count >= 0", name=op.f("ck_steps_non_negative_claim_count")),
@@ -93,13 +100,12 @@ def upgrade() -> None:
             ondelete="CASCADE",
         ),
         sa.PrimaryKeyConstraint("id", name=op.f("pk_steps")),
-        sa.UniqueConstraint("workflow_id", "name", name=op.f("uq_steps_workflow_id")),
+        sa.UniqueConstraint("workflow_id", "name", name="uq_steps_workflow_id_name"),
     )
-    op.create_index("ix_steps_workflow_id", "steps", ["workflow_id"], unique=False)
     op.create_index(
         "ix_steps_ready",
         "steps",
-        ["status", "next_run_at", "id"],
+        ["next_run_at", "id"],
         unique=False,
         postgresql_where=sa.text("status = 'PENDING'"),
     )
@@ -154,6 +160,5 @@ def downgrade() -> None:
         table_name="steps",
         postgresql_where=sa.text("status = 'PENDING'"),
     )
-    op.drop_index("ix_steps_workflow_id", table_name="steps")
     op.drop_table("steps")
     op.drop_table("workflows")

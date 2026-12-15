@@ -31,6 +31,7 @@ class WorkflowModel(Base):
 
     __tablename__ = "workflows"
     __table_args__ = (
+        UniqueConstraint("name", "idempotency_key", name="uq_workflows_name_idempotency_key"),
         CheckConstraint(
             f"status IN ({_WORKFLOW_STATUS_VALUES})",
             name="valid_workflow_status",
@@ -39,6 +40,7 @@ class WorkflowModel(Base):
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
     name: Mapped[str] = mapped_column(String(255), nullable=False)
+    idempotency_key: Mapped[str | None] = mapped_column(String(255), nullable=True)
     input: Mapped[dict[str, Any]] = mapped_column(
         JSONB,
         nullable=False,
@@ -67,19 +69,21 @@ class StepModel(Base):
 
     __tablename__ = "steps"
     __table_args__ = (
-        UniqueConstraint("workflow_id", "name"),
+        UniqueConstraint("workflow_id", "name", name="uq_steps_workflow_id_name"),
         CheckConstraint(
             f"status IN ({_STEP_STATUS_VALUES})",
             name="valid_step_status",
+        ),
+        CheckConstraint(
+            "status <> 'RUNNING' OR (worker_id IS NOT NULL AND lease_expires_at IS NOT NULL)",
+            name="running_requires_lease",
         ),
         CheckConstraint("retries_used >= 0", name="non_negative_retries_used"),
         CheckConstraint("max_retries >= 0", name="non_negative_max_retries"),
         CheckConstraint("claim_count >= 0", name="non_negative_claim_count"),
         CheckConstraint("max_claims >= 1", name="positive_max_claims"),
-        Index("ix_steps_workflow_id", "workflow_id"),
         Index(
             "ix_steps_ready",
-            "status",
             "next_run_at",
             "id",
             postgresql_where=text("status = 'PENDING'"),
@@ -98,6 +102,7 @@ class StepModel(Base):
         nullable=False,
     )
     name: Mapped[str] = mapped_column(String(255), nullable=False)
+    step_type: Mapped[str] = mapped_column(String(255), nullable=False)
     status: Mapped[str] = mapped_column(
         String(32),
         nullable=False,
