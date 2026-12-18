@@ -5,10 +5,13 @@ from pathlib import Path
 
 import pytest
 from sqlalchemy import Engine
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session, sessionmaker
 
+import video_app.demo as video_demo
 import video_app.steps as video_steps
 from orchestrator import Client
+from orchestrator.client import WorkflowStatusInfo
 from orchestrator.db import create_session_factory
 from orchestrator.state_machine import StepStatus, WorkflowStatus
 from orchestrator.worker import Worker
@@ -77,3 +80,84 @@ def test_process_video_end_to_end_zero_sleeps_and_idempotent_external_service(
         assert all(e["apply_count"] == 1 for e in svc.list_effects())
     finally:
         get_video_settings.cache_clear()
+
+
+def test_demo_prints_reconnected_after_transient_db_outage(
+    isolated_registry: None,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    importlib.reload(video_steps)
+
+    class FakeClient:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def __enter__(self) -> "FakeClient":
+            return self
+
+        def __exit__(self, *_: object) -> None:
+            pass
+
+        def submit(self, *args, **kwargs) -> int:
+            return 7
+
+        def status(self, wf_id: int) -> WorkflowStatusInfo:
+            self.calls += 1
+            if self.calls in (2, 3):
+                raise OperationalError("SELECT 1", {}, Exception("restarting"))
+            if self.calls == 1:
+                return WorkflowStatusInfo(
+                    id=wf_id,
+                    name="process_video",
+                    status=WorkflowStatus.RUNNING,
+                    steps={"fetch_upload": StepStatus.RUNNING},
+                )
+            return WorkflowStatusInfo(
+                id=wf_id,
+                name="process_video",
+                status=WorkflowStatus.SUCCEEDED,
+                steps={"fetch_upload": StepStatus.SUCCEEDED},
+            )
+
+    monkeypatch.setattr(video_demo, "Client", FakeClient)
+    exit_code = video_demo.main(["--poll-interval", "0", "--db-retry-timeout", "5"])
+
+    assert exit_code == 0
+    out = capsys.readouterr().out
+    assert "Database unavailable (retrying poll...)" in out
+    assert "Database reconnected" in out
+    assert out.index("Database unavailable") < out.index("Database reconnected")
+    assert "Finished workflow #7: SUCCEEDED" in out
+
+
+def test_demo_exits_with_error_when_db_stays_down_past_timeout(
+    isolated_registry: None,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    importlib.reload(video_steps)
+
+    class AlwaysDownClient:
+        def __enter__(self) -> "AlwaysDownClient":
+            return self
+
+        def __exit__(self, *_: object) -> None:
+            pass
+
+        def submit(self, *args, **kwargs) -> int:
+            return 9
+
+        def status(self, wf_id: int) -> WorkflowStatusInfo:
+            raise OperationalError("SELECT 1", {}, Exception("db gone"))
+
+    ticks = iter([0.0, 10.0, 61.0])
+    monkeypatch.setattr(video_demo, "Client", AlwaysDownClient)
+    monkeypatch.setattr(video_demo.time, "monotonic", lambda: next(ticks))
+
+    exit_code = video_demo.main(["--poll-interval", "0", "--db-retry-timeout", "60"])
+
+    assert exit_code == 1
+    captured = capsys.readouterr()
+    assert "Database unavailable (retrying poll...)" in captured.out
+    assert "database remained unreachable for 60.0s" in captured.err

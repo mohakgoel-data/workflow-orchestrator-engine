@@ -1,8 +1,12 @@
 """CLI demo that submits process_video and polls a live status table."""
 
 import argparse
+import sys
 import time
 from collections.abc import Sequence
+
+import psycopg
+from sqlalchemy.exc import SQLAlchemyError
 
 from orchestrator import Client
 from orchestrator.client import WorkflowStatusInfo
@@ -38,6 +42,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=0.5,
         help="Seconds between status polls.",
     )
+    parser.add_argument(
+        "--db-retry-timeout",
+        type=float,
+        default=60.0,
+        help="Seconds of continuous DB unavailability before exiting with an error.",
+    )
     args = parser.parse_args(argv)
 
     with Client() as client:
@@ -49,8 +59,29 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"Submitted workflow_id={wf_id} (video_id={args.video_id})\n", flush=True)
 
         last_snapshot: tuple[WorkflowStatus, tuple[tuple[str, str], ...]] | None = None
+        db_down_since: float | None = None
         while True:
-            info = client.status(wf_id)
+            try:
+                info = client.status(wf_id)
+            except (SQLAlchemyError, psycopg.Error) as exc:
+                now = time.monotonic()
+                if db_down_since is None:
+                    db_down_since = now
+                    print("Database unavailable (retrying poll...)", flush=True)
+                elif now - db_down_since >= args.db_retry_timeout:
+                    print(
+                        f"Error: database remained unreachable for "
+                        f"{args.db_retry_timeout:.1f}s ({exc}); exiting.",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    return 1
+                time.sleep(args.poll_interval)
+                continue
+
+            if db_down_since is not None:
+                print("Database reconnected", flush=True)
+                db_down_since = None
             snapshot = (
                 info.status,
                 tuple((name, status.value) for name, status in info.steps.items()),
