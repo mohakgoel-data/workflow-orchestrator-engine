@@ -20,6 +20,9 @@ venv/
 htmlcov/
 .coverage
 
+# Local demo external-service state
+.video_app_state.db*
+
 # IDEs & OS
 .vscode/
 .idea/
